@@ -65,9 +65,10 @@ assert_linear_in(&growth_points, /* max bytes per unit */ 128.0);
 ## How it works
 
 It samples live memory on a fixed cadence, fits an ordinary-least-squares line
-through the back half of the run, and fails if the slope exceeds a budget (and the
-fit's r² confirms a real trend, so jittery RSS doesn't false-FAIL) or a hard cap
-is breached. Because reproducing a memory bug doesn't require reproducing
+through the back half of the run, and fails if the slope exceeds your budget or a
+hard cap is breached. RSS is noisy, so the slope budget is your noise knob — set it
+above your platform's jitter, or use the jemalloc sampler for a clean, low-noise
+signal. Because reproducing a memory bug doesn't require reproducing
 production throughput, you drive your event handler directly — bounded by CPU, not
 I/O — so a climb that takes hours in production surfaces in seconds in CI. Run it
 from a seed (or under [navian-dst](https://github.com/TheFuturePlutus/navian-dst))

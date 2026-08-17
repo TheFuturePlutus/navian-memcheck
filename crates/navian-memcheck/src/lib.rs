@@ -214,10 +214,15 @@ pub struct SoakConfig {
     /// Plateau budget: the largest back-half slope, in **bytes per sample**, that
     /// still counts as "leveled off". Anything above this fails as `StillGrowing`.
     pub slope_bytes_per_sample: f64,
-    /// Minimum r² of the back-half fit required before an over-budget slope is
-    /// treated as real growth. A low r² means the tail is noise, not a trend, so
-    /// this guards against false `StillGrowing` on jittery, page-granular RSS. A
-    /// genuine leak fits a near-perfect line, so this never hides one.
+    /// Optional minimum r² of the back-half fit required before an over-budget
+    /// slope is treated as growth. **Off by default (`0.0`).**
+    ///
+    /// Raising it suppresses false `StillGrowing` on jittery RSS — but it is *not*
+    /// on by default and should be used with care: a slow leak buried in page-noise
+    /// also has a low r², so a high floor can mask the very bug this tool exists to
+    /// catch. Prefer tuning [`slope_bytes_per_sample`](Self::slope_bytes_per_sample)
+    /// above your platform's noise floor, or use the jemalloc sampler for a clean
+    /// signal, over relying on this.
     pub min_r2_for_growth: f64,
 }
 
@@ -232,7 +237,7 @@ impl SoakConfig {
             warmup_frac: 0.5,
             max_bytes: None,
             slope_bytes_per_sample: 4096.0,
-            min_r2_for_growth: 0.5,
+            min_r2_for_growth: 0.0, // r² floor off by default — slope alone decides
         }
     }
     /// Set the plateau slope budget in bytes per sample.
@@ -260,8 +265,10 @@ impl SoakConfig {
         self.warmup_frac = frac.clamp(0.0, 0.95);
         self
     }
-    /// Set the minimum back-half r² required before an over-budget slope counts as
-    /// growth. Clamped to `0.0..=1.0`.
+    /// Set the optional back-half r² floor required before an over-budget slope
+    /// counts as growth (clamped to `0.0..=1.0`; `0.0`, the default, disables it).
+    /// Advanced: see the caveat on [`SoakConfig::min_r2_for_growth`] — a high floor
+    /// can mask a slow, noisy leak.
     #[must_use]
     pub fn min_r2(mut self, r2: f64) -> Self {
         self.min_r2_for_growth = r2.clamp(0.0, 1.0);
@@ -451,30 +458,50 @@ fn finalize(cfg: &SoakConfig, samples: Vec<(u64, u64)>, sampler_kind: &'static s
         };
     }
 
+    // Sanitize thresholds here (not just in the builders) so a struct-literal
+    // SoakConfig can never *disable* detection with a non-finite value.
+    let budget = if cfg.slope_bytes_per_sample.is_finite() {
+        cfg.slope_bytes_per_sample
+    } else {
+        0.0 // a non-finite budget errs toward FAIL, never toward a silent pass
+    };
+    let min_r2 = if cfg.min_r2_for_growth.is_finite() {
+        cfg.min_r2_for_growth.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let warmup = if cfg.warmup_frac.is_finite() {
+        cfg.warmup_frac.clamp(0.0, 0.95)
+    } else {
+        0.5
+    };
+    let every = cfg.sample_every.max(1);
+
     // Fit a line through the back half (or configured tail) of the samples.
     let n = samples.len();
-    let start = ((n as f64) * cfg.warmup_frac).floor() as usize;
+    let start = ((n as f64) * warmup).floor() as usize;
     let start = start.min(n.saturating_sub(2)); // keep at least 2 points if we can
     let tail = &samples[start..];
-    let xs: Vec<f64> = tail.iter().map(|(it, _)| *it as f64).collect();
+    // Offset x by the first tick so large iteration counts don't lose f64 precision.
+    let x0 = tail[0].0;
+    let xs: Vec<f64> = tail.iter().map(|(it, _)| (it - x0) as f64).collect();
     let ys: Vec<f64> = tail.iter().map(|(_, b)| *b as f64).collect();
     let fit = linear_fit(&xs, &ys);
     // Convert slope from bytes-per-iteration to bytes-per-sample for a stable,
     // sampling-cadence-independent budget.
-    let slope_per_sample = fit.slope * cfg.sample_every as f64;
+    let slope_per_sample = fit.slope * every as f64;
 
     let verdict = match cfg.max_bytes {
         Some(cap) if peak > cap => Verdict::ExceededCap { peak, cap },
-        // Only call it growth when the slope clears the budget AND the tail actually
-        // looks like a line. A low r² means jitter, not a trend — this prevents a
-        // false FAIL on noisy RSS. A real leak fits a near-perfect line, so a genuine
-        // one is never hidden.
-        _ if slope_per_sample > cfg.slope_bytes_per_sample && fit.r2 >= cfg.min_r2_for_growth => {
-            Verdict::StillGrowing {
-                slope: slope_per_sample,
-                budget: cfg.slope_bytes_per_sample,
-            }
-        }
+        // Growth = slope over budget. The optional r² floor (off by default) can
+        // suppress jittery RSS, but it is NEVER on by default, because a slow leak
+        // buried in page-noise has a low r² — gating on r² by default would mask the
+        // exact bug this tool exists to catch. The budget is the noise knob; for a
+        // clean, low-noise signal use the jemalloc sampler.
+        _ if slope_per_sample > budget && fit.r2 >= min_r2 => Verdict::StillGrowing {
+            slope: slope_per_sample,
+            budget,
+        },
         _ => Verdict::Pass,
     };
 
@@ -518,7 +545,9 @@ where
 /// per unit of driver; a bounded-per-item structure has a small, stable slope and
 /// high `r2`.
 pub fn fit_growth(points: &[(u64, u64)]) -> Fit {
-    let xs: Vec<f64> = points.iter().map(|(d, _)| *d as f64).collect();
+    // Offset x by the first driver value to preserve f64 precision on large inputs.
+    let x0 = points.first().map_or(0, |(d, _)| *d);
+    let xs: Vec<f64> = points.iter().map(|(d, _)| (d - x0) as f64).collect();
     let ys: Vec<f64> = points.iter().map(|(_, b)| *b as f64).collect();
     linear_fit(&xs, &ys)
 }

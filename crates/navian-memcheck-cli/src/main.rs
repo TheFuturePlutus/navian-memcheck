@@ -26,9 +26,9 @@ USAGE:
 REQUIRED:
     --cmd <COMMAND>        Command to run under load (executed via `sh -c`)
 
-DURATION (pick one; default --duration 10m):
+STOP CONDITION (default --duration 10m; if both are given, whichever is hit first):
     --duration <DUR>       Wall-clock budget, e.g. 90s, 20m, 1h
-    --samples <N>          Stop after N samples instead of a duration
+    --samples <N>          Stop after N samples
 
 OPTIONS:
     --interval <DUR>       Time between RSS samples (default 5s)
@@ -38,10 +38,15 @@ OPTIONS:
     --format <text|json>   Output format (default text)
     -h, --help             Print this help
 
+The target runs in its own process group; the whole tree's RSS is summed, and the
+whole group is stopped at the budget. If the target exits on its own before the
+budget, the run is INCONCLUSIVE (a truncated soak can't certify a plateau) — for a
+finite workload, size --samples so the tool stops it first.
+
 EXIT CODES:
-    0  memory plateaued (and stayed under --max)
+    0  memory plateaued (and stayed under --max), full soak completed
     1  still growing, or exceeded --max
-    2  usage / execution error
+    2  target crashed or exited early, too few samples, or a usage error
 ";
 
 fn main() {
@@ -109,18 +114,29 @@ fn run(args: &[String]) -> Result<i32, String> {
         opts.duration = Some(Duration::from_secs(600)); // default 10m
     }
 
-    // Spawn the target under a shell so pipes/flags work as written.
-    let mut child = Command::new("sh")
+    // Spawn the target under a shell so pipes/flags work as written. On Unix we put
+    // it in its own process group so we can sample and signal the whole tree — not
+    // just the shell, which typically forks the real workload as a child.
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(&cmd)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| format!("failed to spawn command: {e}"))?;
-    let pid = child.id();
+    // The child is a new group leader, so its process-group id equals its pid, and
+    // every descendant inherits it. We sample and kill by group.
+    let pgid = child.id();
 
     if !opts.json {
-        eprintln!("navian-memcheck: soaking pid {pid} — {cmd}");
+        eprintln!("navian-memcheck: soaking process group {pgid} — {cmd}");
     }
 
     let mut samples: Vec<(u64, u64)> = Vec::new();
@@ -142,7 +158,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             Err(e) => return Err(format!("waiting on child failed: {e}")),
         }
 
-        if let Some(bytes) = read_rss_bytes(pid) {
+        if let Some(bytes) = read_group_rss_bytes(pgid) {
             consecutive_misses = 0;
             samples.push((tick, bytes));
             tick += 1;
@@ -183,8 +199,8 @@ fn run(args: &[String]) -> Result<i32, String> {
         eprintln!();
     }
 
-    // Stop the target if it's still running.
-    let _ = child.kill();
+    // Stop the whole process group if it's still running — not just the shell.
+    kill_group(pgid);
     let _ = child.wait();
 
     if samples.len() < 3 {
@@ -200,29 +216,36 @@ fn run(args: &[String]) -> Result<i32, String> {
         warmup_frac: opts.warmup,
         max_bytes: opts.max_bytes,
         slope_bytes_per_sample: opts.slope_budget,
-        min_r2_for_growth: 0.5,
+        min_r2_for_growth: 0.0, // r² floor off by default (see the library docs)
     };
     let report = report_from_samples(&cfg, samples, "rss");
 
-    // A target that exited non-zero (crashed) mid-soak is a failed run even if its
-    // memory looked flat until it died — never report that as a pass.
-    let crashed = matches!(child_exited, Some(c) if c != 0);
-
+    // The tool only certifies a plateau when IT ran the full soak. If the target
+    // ended the run itself — crashed, or exited before the budget — the result is
+    // inconclusive (exit 2): a truncated slice of its lifetime can't prove memory
+    // levels off. (`child_exited` is set only when the target stopped on its own;
+    // when we reach the budget we kill it, leaving this `None`.)
     if opts.json {
         print_json(&report, child_exited);
     } else {
         println!("navian-memcheck: {}", report.summary());
         match child_exited {
-            Some(0) => println!("  (target exited cleanly before the budget elapsed)"),
+            Some(0) => {
+                println!(
+                    "  INCONCLUSIVE — target exited before the soak budget; the run was truncated"
+                );
+            }
             Some(code) => {
-                println!("  FAIL — target exited with code {code} before the budget elapsed");
+                println!("  FAIL — target exited with code {code} before the soak budget elapsed");
             }
             None => {}
         }
     }
 
-    // 2 = execution problem (crash or inconclusive), 1 = memory failed, 0 = pass.
-    let code = if crashed || matches!(report.verdict, Verdict::InsufficientSamples { .. }) {
+    // 2 = target ended early / crashed, or inconclusive; 1 = memory failed; 0 = pass.
+    let code = if child_exited.is_some()
+        || matches!(report.verdict, Verdict::InsufficientSamples { .. })
+    {
         2
     } else {
         i32::from(!report.passed())
@@ -230,20 +253,46 @@ fn run(args: &[String]) -> Result<i32, String> {
     Ok(code)
 }
 
-/// Read a process's RSS in bytes via `ps` (portable across macOS and Linux;
-/// `ps -o rss=` reports kilobytes).
-fn read_rss_bytes(pid: u32) -> Option<u64> {
+/// Sum the resident memory (bytes) of an entire process group via `ps` (portable
+/// across macOS and Linux; `ps` reports RSS in kilobytes). This captures the real
+/// workload even when the shell forks it as a child. Returns `None` if the group
+/// is gone or `ps` is unavailable, so the caller can tell that from a real reading.
+fn read_group_rss_bytes(pgid: u32) -> Option<u64> {
     let out = Command::new("ps")
-        .args(["-o", "rss=", "-p", &pid.to_string()])
+        .args(["-A", "-o", "pgid=,rss="])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let s = String::from_utf8_lossy(&out.stdout);
-    let kb: u64 = s.trim().parse().ok()?;
-    Some(kb * 1024)
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total = 0u64;
+    let mut found = false;
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(g), Some(r)) = (it.next(), it.next()) {
+            if let (Ok(g), Ok(kb)) = (g.parse::<u32>(), r.parse::<u64>()) {
+                if g == pgid {
+                    total += kb.saturating_mul(1024);
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then_some(total)
 }
+
+/// Kill an entire process group (the target and every descendant). Uses the `kill`
+/// utility with a negative pid so the crate stays free of `unsafe` libc calls.
+#[cfg(unix)]
+fn kill_group(pgid: u32) {
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pgid}"))
+        .output();
+}
+#[cfg(not(unix))]
+fn kill_group(_pgid: u32) {}
 
 fn print_json(report: &navian_memcheck::SoakReport, child_exited: Option<i32>) {
     let (verdict, detail) = match report.verdict {
@@ -264,8 +313,11 @@ fn print_json(report: &navian_memcheck::SoakReport, child_exited: Option<i32>) {
         ),
     };
     let exited = child_exited.map_or_else(|| "null".into(), |c| c.to_string());
+    // `ok` is the overall gate (matches exit 0): memory passed AND the target ran
+    // the full soak. `passed` is just the memory verdict, kept for detail.
+    let ok = child_exited.is_none() && report.passed();
     println!(
-        "{{\"passed\":{},\"verdict\":\"{verdict}\",\"detail\":{detail},\
+        "{{\"ok\":{ok},\"passed\":{},\"verdict\":\"{verdict}\",\"detail\":{detail},\
 \"sampler\":\"{}\",\"samples\":{},\"baseline_bytes\":{},\"peak_bytes\":{},\
 \"back_half_slope_bytes_per_sample\":{:.1},\"back_half_r2\":{:.4},\"child_exit_code\":{exited}}}",
         report.passed(),

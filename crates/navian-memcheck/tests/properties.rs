@@ -29,7 +29,7 @@ proptest! {
     }
 
     // A steadily rising series whose per-sample step clearly exceeds the budget must
-    // be caught as StillGrowing (r² is ~1 for a straight line, so the r² gate passes).
+    // be caught as StillGrowing — with the default config (r² floor off).
     #[test]
     fn steep_linear_is_caught(base in 1u64..1_000_000, step in 100_000u64..10_000_000, n in 20usize..200) {
         let series: Vec<u64> = (0..n as u64).map(|i| base + i * step).collect();
@@ -39,18 +39,37 @@ proptest! {
         }
     }
 
-    // Bounded jitter around a flat level (no real trend) must not be reported as
-    // growth — this is the r²-gate guarantee against noisy RSS.
+    // Regression guard for the r²-gate false-pass: a flat tail with one large jump
+    // has an over-budget OLS slope but a low r². With the default config (r² floor
+    // off) it MUST be caught — the low r² must not veto a clearly-over-budget slope.
     #[test]
-    fn bounded_jitter_is_not_growth(level in 10_000_000u64..20_000_000, n in 40usize..200) {
-        // Deterministic zig-zag: +/- a small amount, mean flat, low r².
-        let series: Vec<u64> = (0..n as u64)
-            .map(|i| if i % 2 == 0 { level } else { level + 4096 })
-            .collect();
-        prop_assert_ne!(
-            std::mem::discriminant(&verdict_of(&series, 1024.0, None)),
-            std::mem::discriminant(&Verdict::StillGrowing { slope: 0.0, budget: 0.0 })
-        );
+    fn high_slope_low_r2_is_caught(n in 20usize..200) {
+        let level = 100_000_000u64;
+        let mut series = vec![level; n];
+        *series.last_mut().unwrap() = level + 2_000_000_000; // +2 GB jump at the end
+        match verdict_of(&series, 4096.0, None) {
+            Verdict::StillGrowing { .. } => {}
+            other => prop_assert!(false, "high slope with low r² must be caught, got {:?}", other),
+        }
+    }
+
+    // A struct-literal config with non-finite thresholds must never *disable*
+    // detection: a clearly-rising series must still fail.
+    #[test]
+    fn nonfinite_thresholds_do_not_disable_detection(n in 20usize..100, step in 100_000u64..1_000_000) {
+        let samples: Vec<(u64, u64)> = (0..n as u64).map(|i| (i, 1_000_000 + i * step)).collect();
+        let cfg = SoakConfig {
+            iterations: n as u64,
+            sample_every: 1,
+            warmup_frac: f64::NAN,
+            max_bytes: None,
+            slope_bytes_per_sample: f64::NAN,
+            min_r2_for_growth: f64::NAN,
+        };
+        match report_from_samples(&cfg, samples, "test").verdict {
+            Verdict::StillGrowing { .. } => {}
+            other => prop_assert!(false, "non-finite thresholds must not disable detection, got {:?}", other),
+        }
     }
 
     // A hard-cap breach always wins, regardless of slope.
