@@ -1,0 +1,24 @@
+[package]
+name = "navian-memcheck-cli"
+description = "Command-line soak runner for navian-memcheck: run any command under load and gate CI on the plateau property — its RSS must level off after warmup."
+keywords = ["memory", "leak", "soak", "cli", "ci"]
+categories = ["command-line-utilities", "development-tools::testing"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[[bin]]
+name = "navian-memcheck"
+path = "src/main.rs"
+
+[dependencies]
+# CLI samples a CHILD process's RSS via the OS; it needs the plateau math and
+# report types, not the in-process jemalloc sampler.
+navian-memcheck = { path = "../navian-memcheck", version = "0.1.0", default-features = false }
+
+[lints]
+workspace = true

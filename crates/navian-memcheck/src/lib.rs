@@ -1,0 +1,602 @@
+//! # navian-memcheck
+//!
+//! **Resource-leak / soak testing as a `cargo test` assertion.**
+//!
+//! The bug that took down a 52 GB process in production was not a leak in the
+//! classic sense: every byte was *reachable*. A per-session map simply grew
+//! without bound because nothing ever evicted it. `LeakSanitizer` and Valgrind
+//! `memcheck` are blind to this — the memory is still referenced, so to them it
+//! is "in use", not "lost". A heap profiler would show it, but only if a human
+//! sat and eyeballed a flamegraph.
+//!
+//! `navian-memcheck` asserts the *property that was actually violated*: **after
+//! a warmup period, live memory PLATEAUS.** You drive a workload under sustained
+//! load; the crate samples live heap on a fixed cadence, fits a line through the
+//! back half of the run, and fails if the slope is still climbing or a hard cap
+//! is breached. It is a pass/fail check you drop into a test — no profiler, no
+//! flamegraph, no platform.
+//!
+//! ```no_run
+//! use navian_memcheck::{soak, SoakConfig};
+//!
+//! # fn process_one_event(_: u64) {}
+//! let report = soak(&SoakConfig::iterations(200_000), |i| {
+//!     process_one_event(i); // your real per-event work
+//! });
+//! report.assert(); // panics with a readable summary if memory kept growing
+//! ```
+//!
+//! ## Activation: one dependency, one test, zero code changes
+//!
+//! Add the crate and write one test. Nothing in your production code changes.
+//!
+//! ```toml
+//! [dev-dependencies]
+//! navian-memcheck = "0.1"
+//! ```
+//!
+//! The default [`RssSampler`] reads the OS, so there is no allocator to install
+//! and no global state to set up.
+//!
+//! ## Two surfaces
+//!
+//! - **In-process** ([`soak`], [`assert_bounded`], [`assert_linear_in`]) — drive a
+//!   workload closure and watch *this* process's memory. Runs in your test suite.
+//! - **Out-of-process** — the `navian-memcheck` CLI soaks *any* command's RSS over
+//!   a duration and gates CI on the same plateau property, with no code at all. See
+//!   the `navian-memcheck-cli` crate.
+//!
+//! ## Sampling precision (optional)
+//!
+//! The default reads process RSS — coarser (page-granular, includes allocator
+//! retention) but zero-setup. For a cleaner in-process signal, enable the
+//! `jemalloc` feature and pass [`JemallocSampler`] to [`soak_with`]; it reads
+//! jemalloc `stats.allocated` (live bytes, no page noise). That requires jemalloc
+//! to be the global allocator — one line, and free for services already on it:
+//!
+//! ```ignore
+//! #[global_allocator]
+//! static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+//! ```
+//!
+//! ## Determinism
+//!
+//! Memory boundedness is a property, and like any property it is only trustworthy
+//! if the run that checks it is reproducible. Drive your workload from a seeded
+//! RNG (or under [`navian-dst`](https://github.com/TheFuturePlutus/navian-dst)) so
+//! that a soak which fails on seed *N* fails again, identically, on seed *N* — and
+//! so you can bisect the growth to the event that caused it.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::fmt;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Sampler
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A source of "live memory, in bytes, right now".
+///
+/// Implementors return a monotonic-ish estimate of the memory the process is
+/// currently holding. Two implementations ship with the crate: [`RssSampler`]
+/// (always available) and `JemallocSampler` (with the `jemalloc` feature).
+pub trait Sampler {
+    /// Current live memory in bytes. Should be cheap enough to call thousands of
+    /// times per run.
+    fn sample(&self) -> u64;
+    /// Short human label for what is being measured (shown in reports).
+    fn kind(&self) -> &'static str;
+}
+
+/// Process resident-set-size sampler. Always available, no allocator requirement,
+/// but coarser than jemalloc: page-granular and inflated by allocator retention.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RssSampler;
+
+impl Sampler for RssSampler {
+    fn sample(&self) -> u64 {
+        memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64)
+    }
+    fn kind(&self) -> &'static str {
+        "rss"
+    }
+}
+
+/// In-process live-heap sampler backed by jemalloc `stats.allocated`.
+///
+/// Requires jemalloc to be the active global allocator (see the crate docs). The
+/// reading is the number of bytes currently handed out by the allocator — the
+/// cleanest signal for "did my data structures stop growing".
+#[cfg(feature = "jemalloc")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct JemallocSampler;
+
+#[cfg(feature = "jemalloc")]
+impl Sampler for JemallocSampler {
+    fn sample(&self) -> u64 {
+        use tikv_jemalloc_ctl::{epoch, stats};
+        // `allocated` is only refreshed when the epoch is advanced.
+        let _ = epoch::advance();
+        stats::allocated::read().unwrap_or(0) as u64
+    }
+    fn kind(&self) -> &'static str {
+        "jemalloc/allocated"
+    }
+}
+
+/// The sampler [`soak`] and friends use when you don't pass one explicitly.
+///
+/// This is [`RssSampler`] — it reads the OS and needs no allocator setup, so the
+/// zero-config path is just `cargo add navian-memcheck` plus one soak test. For a
+/// cleaner in-process signal, enable the `jemalloc` feature and pass
+/// [`JemallocSampler`] to [`soak_with`].
+pub type DefaultSampler = RssSampler;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Linear fit (ordinary least squares)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Result of an ordinary-least-squares fit of `y = slope * x + intercept`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    /// Change in `y` per unit `x`.
+    pub slope: f64,
+    /// `y` at `x = 0`.
+    pub intercept: f64,
+    /// Coefficient of determination in `[0, 1]`; `1.0` is a perfect line.
+    pub r2: f64,
+}
+
+/// Least-squares fit of `ys` against `xs`. Returns a zero-slope fit when there
+/// are fewer than two points or `xs` has no spread.
+pub fn linear_fit(xs: &[f64], ys: &[f64]) -> Fit {
+    let n = xs.len().min(ys.len());
+    if n < 2 {
+        return Fit {
+            slope: 0.0,
+            intercept: ys.first().copied().unwrap_or(0.0),
+            r2: 1.0,
+        };
+    }
+    let nf = n as f64;
+    let mean_x = xs[..n].iter().sum::<f64>() / nf;
+    let mean_y = ys[..n].iter().sum::<f64>() / nf;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    let mut syy = 0.0;
+    for i in 0..n {
+        let dx = xs[i] - mean_x;
+        let dy = ys[i] - mean_y;
+        sxx += dx * dx;
+        sxy += dx * dy;
+        syy += dy * dy;
+    }
+    if sxx == 0.0 {
+        return Fit {
+            slope: 0.0,
+            intercept: mean_y,
+            r2: 1.0,
+        };
+    }
+    let slope = sxy / sxx;
+    let intercept = mean_y - slope * mean_x;
+    // r2 = explained / total variance; guard the flat-y case.
+    let r2 = if syy == 0.0 {
+        1.0
+    } else {
+        (sxy * sxy) / (sxx * syy)
+    };
+    Fit {
+        slope,
+        intercept,
+        r2: r2.clamp(0.0, 1.0),
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Soak
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// How to run a soak: how long, how often to sample, and what "still growing"
+/// and "too big" mean.
+#[derive(Debug, Clone, Copy)]
+pub struct SoakConfig {
+    /// Number of times the workload closure is invoked.
+    pub iterations: u64,
+    /// Sample live memory every `sample_every` iterations. Must be `>= 1`.
+    pub sample_every: u64,
+    /// Fraction of the run (by sample count) to *discard* as warmup before
+    /// measuring the plateau slope. `0.5` fits the line through the back half.
+    pub warmup_frac: f64,
+    /// Optional hard ceiling on peak live bytes. `None` disables the cap check.
+    pub max_bytes: Option<u64>,
+    /// Plateau budget: the largest back-half slope, in **bytes per sample**, that
+    /// still counts as "leveled off". Anything above this fails as `StillGrowing`.
+    pub slope_bytes_per_sample: f64,
+    /// Minimum r² of the back-half fit required before an over-budget slope is
+    /// treated as real growth. A low r² means the tail is noise, not a trend, so
+    /// this guards against false `StillGrowing` on jittery, page-granular RSS. A
+    /// genuine leak fits a near-perfect line, so this never hides one.
+    pub min_r2_for_growth: f64,
+}
+
+impl SoakConfig {
+    /// A sensible default soak of `iterations` events: 200 samples, back-half
+    /// plateau check, ~4 KB/sample slope budget, no hard cap.
+    pub fn iterations(iterations: u64) -> Self {
+        let sample_every = (iterations / 200).max(1);
+        SoakConfig {
+            iterations,
+            sample_every,
+            warmup_frac: 0.5,
+            max_bytes: None,
+            slope_bytes_per_sample: 4096.0,
+            min_r2_for_growth: 0.5,
+        }
+    }
+    /// Set the plateau slope budget in bytes per sample.
+    #[must_use]
+    pub fn slope_budget(mut self, bytes_per_sample: f64) -> Self {
+        self.slope_bytes_per_sample = bytes_per_sample;
+        self
+    }
+    /// Set a hard ceiling on peak live bytes.
+    #[must_use]
+    pub fn max_bytes(mut self, cap: u64) -> Self {
+        self.max_bytes = Some(cap);
+        self
+    }
+    /// Set how many iterations pass between samples.
+    #[must_use]
+    pub fn sample_every(mut self, every: u64) -> Self {
+        self.sample_every = every.max(1);
+        self
+    }
+    /// Set the warmup fraction discarded before the plateau fit. The value is
+    /// clamped to `0.0..=0.95`.
+    #[must_use]
+    pub fn warmup_frac(mut self, frac: f64) -> Self {
+        self.warmup_frac = frac.clamp(0.0, 0.95);
+        self
+    }
+    /// Set the minimum back-half r² required before an over-budget slope counts as
+    /// growth. Clamped to `0.0..=1.0`.
+    #[must_use]
+    pub fn min_r2(mut self, r2: f64) -> Self {
+        self.min_r2_for_growth = r2.clamp(0.0, 1.0);
+        self
+    }
+}
+
+/// Why a soak passed or failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Verdict {
+    /// Memory plateaued and stayed under any configured cap.
+    Pass,
+    /// Peak live bytes exceeded the configured hard cap.
+    ExceededCap {
+        /// Observed peak.
+        peak: u64,
+        /// Configured ceiling.
+        cap: u64,
+    },
+    /// Back-half slope exceeded the plateau budget — memory was still climbing.
+    StillGrowing {
+        /// Observed back-half slope, bytes per sample.
+        slope: f64,
+        /// Configured budget, bytes per sample.
+        budget: f64,
+    },
+    /// The run produced too little signal to judge — fewer than two samples, or
+    /// every sample read zero bytes (sampler unsupported on this platform). This
+    /// is **not** a pass; treat it as a failed run to investigate.
+    InsufficientSamples {
+        /// Human-readable reason the run was inconclusive.
+        reason: &'static str,
+    },
+}
+
+/// The outcome of a [`soak`] run: the raw samples plus the computed verdict.
+#[derive(Debug, Clone)]
+pub struct SoakReport {
+    /// `(iteration, live_bytes)` pairs, in order.
+    pub samples: Vec<(u64, u64)>,
+    /// Live bytes at the first sample (rough baseline).
+    pub baseline: u64,
+    /// Peak live bytes observed across the whole run.
+    pub peak: u64,
+    /// Back-half slope in bytes per sample (the plateau signal).
+    pub back_half_slope: f64,
+    /// R² of the back-half fit (how line-like the tail was).
+    pub back_half_r2: f64,
+    /// What the sampler measured.
+    pub sampler_kind: &'static str,
+    /// Pass / fail and why.
+    pub verdict: Verdict,
+}
+
+impl SoakReport {
+    /// `true` if the verdict is [`Verdict::Pass`].
+    pub fn passed(&self) -> bool {
+        matches!(self.verdict, Verdict::Pass)
+    }
+
+    /// Panic with [`summary`](Self::summary) if the soak did not pass. The
+    /// idiomatic last line of a `#[test]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the verdict is anything other than [`Verdict::Pass`] — i.e. the
+    /// memory kept growing, breached a cap, or the run was inconclusive.
+    pub fn assert(&self) {
+        assert!(self.passed(), "navian-memcheck: {}", self.summary());
+    }
+
+    /// One-line, human-readable result summary.
+    pub fn summary(&self) -> String {
+        let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+        let verdict = match self.verdict {
+            Verdict::Pass => "PASS — memory plateaued".to_string(),
+            Verdict::ExceededCap { peak, cap } => {
+                format!("FAIL — peak {:.1} MB exceeded cap {:.1} MB", mb(peak), mb(cap))
+            }
+            Verdict::StillGrowing { slope, budget } => format!(
+                "FAIL — still growing: back-half slope {slope:.0} B/sample > budget {budget:.0} B/sample"
+            ),
+            Verdict::InsufficientSamples { reason } => {
+                format!("INCONCLUSIVE — {reason}")
+            }
+        };
+        format!(
+            "{verdict} [sampler={}, samples={}, baseline={:.1} MB, peak={:.1} MB, slope={:.0} B/sample, r2={:.2}]",
+            self.sampler_kind,
+            self.samples.len(),
+            mb(self.baseline),
+            mb(self.peak),
+            self.back_half_slope,
+            self.back_half_r2,
+        )
+    }
+}
+
+impl fmt::Display for SoakReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.summary())
+    }
+}
+
+/// Run `work` for `cfg.iterations`, sampling live heap with the [`DefaultSampler`],
+/// and return a [`SoakReport`]. See [`soak_with`] to supply a sampler.
+pub fn soak(cfg: &SoakConfig, work: impl FnMut(u64)) -> SoakReport {
+    soak_with(cfg, DefaultSampler::default(), work)
+}
+
+/// One-line convenience: soak `iterations` of `work` with default settings and
+/// assert the result plateaus. Equivalent to
+/// `soak(&SoakConfig::iterations(iterations), work).assert()`.
+///
+/// ```no_run
+/// # fn process_one_event(_: u64) {}
+/// navian_memcheck::assert_plateau(200_000, |i| process_one_event(i));
+/// ```
+///
+/// # Panics
+///
+/// Panics if memory did not plateau (see [`SoakReport::assert`]).
+pub fn assert_plateau(iterations: u64, work: impl FnMut(u64)) {
+    soak(&SoakConfig::iterations(iterations), work).assert();
+}
+
+/// Like [`soak`] but with an explicit [`Sampler`].
+// The sampler impls are zero-sized; taking one by value reads naturally at the
+// call site (`soak_with(cfg, RssSampler, work)`) and costs nothing.
+#[allow(clippy::needless_pass_by_value)]
+pub fn soak_with<S: Sampler>(
+    cfg: &SoakConfig,
+    sampler: S,
+    mut work: impl FnMut(u64),
+) -> SoakReport {
+    let every = cfg.sample_every.max(1);
+    let mut samples: Vec<(u64, u64)> = Vec::with_capacity((cfg.iterations / every) as usize + 1);
+
+    for i in 0..cfg.iterations {
+        work(i);
+        if (i + 1) % every == 0 {
+            samples.push((i + 1, sampler.sample()));
+        }
+    }
+    // Guarantee at least one tail sample even if iterations isn't a multiple of `every`.
+    if cfg.iterations > 0 && samples.last().map(|(it, _)| *it) != Some(cfg.iterations) {
+        samples.push((cfg.iterations, sampler.sample()));
+    }
+
+    finalize(cfg, samples, sampler.kind())
+}
+
+/// Build a [`SoakReport`] from samples collected *outside* this process — e.g.
+/// the CLI polling another process's RSS. Pass `(tick, bytes)` pairs with one
+/// tick per sample and set `cfg.sample_every == 1` so the slope is reported in
+/// bytes-per-sample.
+pub fn report_from_samples(
+    cfg: &SoakConfig,
+    samples: Vec<(u64, u64)>,
+    sampler_kind: &'static str,
+) -> SoakReport {
+    finalize(cfg, samples, sampler_kind)
+}
+
+/// Compute peak, back-half slope, and verdict from collected samples.
+fn finalize(cfg: &SoakConfig, samples: Vec<(u64, u64)>, sampler_kind: &'static str) -> SoakReport {
+    let baseline = samples.first().map_or(0, |(_, b)| *b);
+    let peak = samples.iter().map(|(_, b)| *b).max().unwrap_or(0);
+
+    // Guard degenerate runs so they can never masquerade as a plateau.
+    let inconclusive_reason = if samples.len() < 2 {
+        Some("fewer than 2 samples collected")
+    } else if peak == 0 {
+        Some("every sample read 0 bytes — is the sampler supported on this platform?")
+    } else {
+        None
+    };
+    if let Some(reason) = inconclusive_reason {
+        return SoakReport {
+            samples,
+            baseline,
+            peak,
+            back_half_slope: 0.0,
+            back_half_r2: 0.0,
+            sampler_kind,
+            verdict: Verdict::InsufficientSamples { reason },
+        };
+    }
+
+    // Fit a line through the back half (or configured tail) of the samples.
+    let n = samples.len();
+    let start = ((n as f64) * cfg.warmup_frac).floor() as usize;
+    let start = start.min(n.saturating_sub(2)); // keep at least 2 points if we can
+    let tail = &samples[start..];
+    let xs: Vec<f64> = tail.iter().map(|(it, _)| *it as f64).collect();
+    let ys: Vec<f64> = tail.iter().map(|(_, b)| *b as f64).collect();
+    let fit = linear_fit(&xs, &ys);
+    // Convert slope from bytes-per-iteration to bytes-per-sample for a stable,
+    // sampling-cadence-independent budget.
+    let slope_per_sample = fit.slope * cfg.sample_every as f64;
+
+    let verdict = match cfg.max_bytes {
+        Some(cap) if peak > cap => Verdict::ExceededCap { peak, cap },
+        // Only call it growth when the slope clears the budget AND the tail actually
+        // looks like a line. A low r² means jitter, not a trend — this prevents a
+        // false FAIL on noisy RSS. A real leak fits a near-perfect line, so a genuine
+        // one is never hidden.
+        _ if slope_per_sample > cfg.slope_bytes_per_sample && fit.r2 >= cfg.min_r2_for_growth => {
+            Verdict::StillGrowing {
+                slope: slope_per_sample,
+                budget: cfg.slope_bytes_per_sample,
+            }
+        }
+        _ => Verdict::Pass,
+    };
+
+    SoakReport {
+        samples,
+        baseline,
+        peak,
+        back_half_slope: slope_per_sample,
+        back_half_r2: fit.r2,
+        sampler_kind,
+        verdict,
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Bounded-state assertions
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Assert that a size metric never exceeds `cap` as a driver sweeps over
+/// `drivers`. Use this to prove a structure is bounded regardless of input scale
+/// — e.g. "no matter how many distinct sessions arrive, the session map holds at
+/// most `cap` entries."
+///
+/// # Panics
+///
+/// Panics on the first driver value whose measurement exceeds `cap`.
+pub fn assert_bounded<I>(cap: u64, drivers: I, mut measure: impl FnMut(u64) -> u64)
+where
+    I: IntoIterator<Item = u64>,
+{
+    for d in drivers {
+        let got = measure(d);
+        assert!(
+            got <= cap,
+            "navian-memcheck: bound violated at driver={d}: measured {got} > cap {cap}"
+        );
+    }
+}
+
+/// Fit `(driver, bytes)` growth points and return the [`Fit`]. `slope` is bytes
+/// per unit of driver; a bounded-per-item structure has a small, stable slope and
+/// high `r2`.
+pub fn fit_growth(points: &[(u64, u64)]) -> Fit {
+    let xs: Vec<f64> = points.iter().map(|(d, _)| *d as f64).collect();
+    let ys: Vec<f64> = points.iter().map(|(_, b)| *b as f64).collect();
+    linear_fit(&xs, &ys)
+}
+
+/// Assert that memory grows *at most linearly* in a driver and no faster than
+/// `max_bytes_per_unit`. Catches super-linear blowups (e.g. an accidental O(n²)
+/// retained buffer) that a single-point check would miss.
+///
+/// # Panics
+///
+/// Panics if the fitted slope exceeds `max_bytes_per_unit`.
+pub fn assert_linear_in(points: &[(u64, u64)], max_bytes_per_unit: f64) -> Fit {
+    let fit = fit_growth(points);
+    assert!(
+        fit.slope <= max_bytes_per_unit,
+        "navian-memcheck: growth too steep: {:.1} B/unit > budget {:.1} B/unit (r2={:.2})",
+        fit.slope,
+        max_bytes_per_unit,
+        fit.r2
+    );
+    fit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linear_fit_recovers_slope() {
+        let xs = [0.0, 1.0, 2.0, 3.0, 4.0];
+        let ys = [1.0, 3.0, 5.0, 7.0, 9.0]; // y = 2x + 1
+        let fit = linear_fit(&xs, &ys);
+        assert!((fit.slope - 2.0).abs() < 1e-9);
+        assert!((fit.intercept - 1.0).abs() < 1e-9);
+        assert!((fit.r2 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flat_series_is_a_plateau() {
+        let samples: Vec<(u64, u64)> = (0..100).map(|i| (i, 10_000_000)).collect();
+        let cfg = SoakConfig::iterations(100);
+        let report = finalize(&cfg, samples, "test");
+        assert!(report.passed(), "{}", report.summary());
+        assert!(report.back_half_slope.abs() < 1.0);
+    }
+
+    #[test]
+    fn rising_series_still_growing() {
+        // +100 KB per sample, forever.
+        let samples: Vec<(u64, u64)> = (0..100).map(|i| (i, 1_000_000 + i * 100_000)).collect();
+        let cfg = SoakConfig::iterations(100)
+            .sample_every(1)
+            .slope_budget(4096.0);
+        let report = finalize(&cfg, samples, "test");
+        assert!(!report.passed());
+        matches!(report.verdict, Verdict::StillGrowing { .. });
+    }
+
+    #[test]
+    fn cap_breach_beats_slope_check() {
+        let samples: Vec<(u64, u64)> = (0..50).map(|i| (i, 50_000_000)).collect();
+        let cfg = SoakConfig::iterations(50).max_bytes(10_000_000);
+        let report = finalize(&cfg, samples, "test");
+        assert!(matches!(report.verdict, Verdict::ExceededCap { .. }));
+    }
+
+    #[test]
+    fn assert_linear_accepts_bounded_growth() {
+        // 64 bytes per entry, exactly linear.
+        let pts: Vec<(u64, u64)> = (0..1000).step_by(50).map(|n| (n, n * 64)).collect();
+        let fit = assert_linear_in(&pts, 128.0);
+        assert!((fit.slope - 64.0).abs() < 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "bound violated")]
+    fn assert_bounded_catches_unbounded() {
+        // measured == driver, so it blows past a fixed cap.
+        assert_bounded(500, (0..1000u64).step_by(100), |d| d);
+    }
+}

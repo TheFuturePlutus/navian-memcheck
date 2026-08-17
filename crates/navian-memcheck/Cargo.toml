@@ -1,0 +1,35 @@
+[package]
+name = "navian-memcheck"
+description = "Resource-leak / soak testing as a cargo-test assertion: run a workload under load and prove its memory PLATEAUS after warmup — catching reachable, unbounded growth that leak detectors miss."
+keywords = ["memory", "leak", "soak", "testing", "reliability"]
+categories = ["development-tools::testing", "development-tools::profiling"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+
+[features]
+# Zero-config by default: the RSS sampler reads the OS and needs no setup, so the
+# whole activation story is `cargo add navian-memcheck` + one soak test.
+default = []
+# Opt-in precision: in-process live-heap sampling via jemalloc stats.allocated
+# (cleaner, no page noise). Requires tikv-jemallocator as the #[global_allocator]
+# — free for services already on jemalloc.
+jemalloc = ["dep:tikv-jemalloc-ctl"]
+
+[dependencies]
+tikv-jemalloc-ctl = { version = "0.6", optional = true, features = ["stats"] }
+memory-stats = "1"
+
+[dev-dependencies]
+tikv-jemallocator = "0.6"
+proptest = "1"
+
+[package.metadata.docs.rs]
+all-features = true
+
+[lints]
+workspace = true
