@@ -84,7 +84,14 @@ fn run(args: &[String]) -> Result<i32, String> {
             "--cmd" => opts.cmd = Some(val()?),
             "--duration" => opts.duration = Some(parse_duration(&val()?)?),
             "--samples" => opts.max_samples = Some(parse_u64(&val()?)?),
-            "--interval" => opts.interval = parse_duration(&val()?)?,
+            "--interval" => {
+                opts.interval = parse_duration(&val()?)?;
+                if opts.interval.is_zero() {
+                    // A zero interval either certifies a "soak" over ~no elapsed time
+                    // (with --samples) or busy-spins spawning `ps` (without). Reject it.
+                    return Err("--interval must be greater than zero".into());
+                }
+            }
             "--warmup" => {
                 let w = parse_f64(&val()?)?;
                 if !w.is_finite() || !(0.0..=0.95).contains(&w) {
@@ -135,6 +142,11 @@ fn run(args: &[String]) -> Result<i32, String> {
     // every descendant inherits it. We sample and kill by group.
     let pgid = child.id();
 
+    // Kill the whole soaked group on EVERY exit path — including the error returns in
+    // the loop below (RSS-read failure, wait error). Without this, an early error left
+    // the workload running. Signalling an already-dead group is a harmless no-op.
+    let _group_guard = GroupGuard(pgid);
+
     if !opts.json {
         eprintln!("navian-memcheck: soaking process group {pgid} — {cmd}");
     }
@@ -148,7 +160,13 @@ fn run(args: &[String]) -> Result<i32, String> {
     loop {
         sleep(opts.interval);
 
-        // Did the target exit on its own? Record and stop.
+        // Did the target exit on its own? Any self-exit makes the run INCONCLUSIVE:
+        // the tool only certifies a plateau over a soak window IT bounded (via
+        // --samples/--duration, stopping a still-running target). A target that exits
+        // first — even one tick before the budget — may have crashed or simply
+        // finished, and a truncated lifetime can't prove memory levels off. Erring
+        // toward inconclusive (never a false pass) is the whole point. For a finite
+        // workload, size --samples so the tool stops it first.
         match child.try_wait() {
             Ok(Some(status)) => {
                 child_exited = Some(status.code().unwrap_or(-1));
@@ -294,6 +312,15 @@ fn kill_group(pgid: u32) {
 #[cfg(not(unix))]
 fn kill_group(_pgid: u32) {}
 
+/// RAII guard: kills the soaked process group when it drops, so no exit path from
+/// the sampling loop (normal, error, or panic) can leave the workload running.
+struct GroupGuard(u32);
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        kill_group(self.0);
+    }
+}
+
 fn print_json(report: &navian_memcheck::SoakReport, child_exited: Option<i32>) {
     let (verdict, detail) = match report.verdict {
         Verdict::Pass => ("pass", String::from("null")),
@@ -408,7 +435,17 @@ fn parse_size(s: &str) -> Result<u64, String> {
     if !n.is_finite() || n < 0.0 {
         return Err(format!("size must be a finite, non-negative number: `{s}`"));
     }
-    Ok((n * mult as f64) as u64)
+    // Check the PRODUCT, not just `n`: a large finite `n` (e.g. 1e300) times the unit
+    // overflows to +inf, and `inf as u64` saturates to u64::MAX — which would silently
+    // DISABLE a budget/cap instead of rejecting the input. Reject non-representable sizes.
+    let bytes = n * mult as f64;
+    // `>=`, not `>`: `u64::MAX as f64` rounds UP to 2^64, so exactly 2^64 would slip
+    // past `>` and then `as u64` saturates to u64::MAX — silently disabling the
+    // budget/cap. Reject anything that isn't strictly below that boundary.
+    if !bytes.is_finite() || bytes >= u64::MAX as f64 {
+        return Err(format!("size out of range: `{s}`"));
+    }
+    Ok(bytes as u64)
 }
 
 #[cfg(test)]
@@ -431,5 +468,16 @@ mod tests {
         assert_eq!(parse_size("6GB").unwrap(), 6 * 1024 * 1024 * 1024);
         assert_eq!(parse_size("500kb").unwrap(), 500 * 1024);
         assert!(parse_size("-1mb").is_err());
+        // Overflow: a huge finite size must be REJECTED, not saturate to u64::MAX
+        // (which would silently disable a budget/cap).
+        assert!(parse_size("1e300gb").is_err());
+        assert!(parse_size("inf").is_err());
+        // 2^64 exactly must be rejected (u64::MAX as f64 rounds up to 2^64).
+        assert!(parse_size("18446744073709551616b").is_err());
+    }
+
+    #[test]
+    fn zero_interval_is_rejected() {
+        assert!(run(&["soak".into(), "--cmd".into(), "true".into(), "--interval".into(), "0s".into()]).is_err());
     }
 }

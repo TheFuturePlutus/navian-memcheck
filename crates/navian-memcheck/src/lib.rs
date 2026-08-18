@@ -475,21 +475,22 @@ fn finalize(cfg: &SoakConfig, samples: Vec<(u64, u64)>, sampler_kind: &'static s
     } else {
         0.5
     };
-    let every = cfg.sample_every.max(1);
-
     // Fit a line through the back half (or configured tail) of the samples.
     let n = samples.len();
     let start = ((n as f64) * warmup).floor() as usize;
     let start = start.min(n.saturating_sub(2)); // keep at least 2 points if we can
     let tail = &samples[start..];
-    // Offset x by the first tick so large iteration counts don't lose f64 precision.
-    let x0 = tail[0].0;
-    let xs: Vec<f64> = tail.iter().map(|(it, _)| (it - x0) as f64).collect();
+    // Fit against sample INDEX (0,1,2,…), NOT the caller-supplied ticks. For the
+    // uniform cadence of an internal soak this is identical to fitting the ticks and
+    // rescaling to bytes-per-sample, but it is robust on the public sample-based API:
+    // duplicate ticks (a zero x-range) would fit slope 0 and FALSE-PASS growing
+    // memory, and non-monotonic ticks would underflow the unsigned offset. Index x
+    // sidesteps both — and bytes-per-sample is exactly the cadence-independent metric
+    // we want.
+    let xs: Vec<f64> = (0..tail.len()).map(|i| i as f64).collect();
     let ys: Vec<f64> = tail.iter().map(|(_, b)| *b as f64).collect();
     let fit = linear_fit(&xs, &ys);
-    // Convert slope from bytes-per-iteration to bytes-per-sample for a stable,
-    // sampling-cadence-independent budget.
-    let slope_per_sample = fit.slope * every as f64;
+    let slope_per_sample = fit.slope;
 
     let verdict = match cfg.max_bytes {
         Some(cap) if peak > cap => Verdict::ExceededCap { peak, cap },
@@ -545,8 +546,11 @@ where
 /// per unit of driver; a bounded-per-item structure has a small, stable slope and
 /// high `r2`.
 pub fn fit_growth(points: &[(u64, u64)]) -> Fit {
-    // Offset x by the first driver value to preserve f64 precision on large inputs.
-    let x0 = points.first().map_or(0, |(d, _)| *d);
+    // Offset x by the MINIMUM driver value (not the first) to preserve f64 precision
+    // on large inputs AND stay panic-free on unsorted/non-monotonic drivers — a first
+    // offset would underflow the unsigned subtraction (debug panic / release wrap to a
+    // huge x, corrupting the fit) whenever a later driver is smaller than the first.
+    let x0 = points.iter().map(|(d, _)| *d).min().unwrap_or(0);
     let xs: Vec<f64> = points.iter().map(|(d, _)| (d - x0) as f64).collect();
     let ys: Vec<f64> = points.iter().map(|(_, b)| *b as f64).collect();
     linear_fit(&xs, &ys)
@@ -560,6 +564,26 @@ pub fn fit_growth(points: &[(u64, u64)]) -> Fit {
 ///
 /// Panics if the fitted slope exceeds `max_bytes_per_unit`.
 pub fn assert_linear_in(points: &[(u64, u64)], max_bytes_per_unit: f64) -> Fit {
+    // A line needs ≥2 points; fewer can't measure a slope, and a non-finite or
+    // negative budget would silently DISABLE the assertion. Reject both loudly rather
+    // than let a misuse turn into a false pass.
+    assert!(
+        points.len() >= 2,
+        "navian-memcheck: assert_linear_in needs at least 2 points, got {}",
+        points.len()
+    );
+    // Distinct driver values are required, not just ≥2 points: with no x-spread the
+    // least-squares slope collapses to 0 and would FALSE-PASS any growth. Reject it.
+    let x_min = points.iter().map(|(d, _)| *d).min().unwrap();
+    let x_max = points.iter().map(|(d, _)| *d).max().unwrap();
+    assert!(
+        x_max > x_min,
+        "navian-memcheck: assert_linear_in needs at least two distinct driver values (all were {x_min})"
+    );
+    assert!(
+        max_bytes_per_unit.is_finite() && max_bytes_per_unit >= 0.0,
+        "navian-memcheck: max_bytes_per_unit must be finite and non-negative, got {max_bytes_per_unit}"
+    );
     let fit = fit_growth(points);
     assert!(
         fit.slope <= max_bytes_per_unit,
@@ -583,6 +607,72 @@ mod tests {
         assert!((fit.slope - 2.0).abs() < 1e-9);
         assert!((fit.intercept - 1.0).abs() < 1e-9);
         assert!((fit.r2 - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn duplicate_ticks_do_not_hide_growth() {
+        // Every sample carries the SAME tick (0). Fitting against ticks would give a
+        // zero x-range → slope 0 → FALSE PASS. Fitting against sample index catches it.
+        let samples: Vec<(u64, u64)> = (0..12)
+            .map(|i| (0u64, 100_000_000 + i * 10_000_000))
+            .collect();
+        let r = report_from_samples(&SoakConfig::iterations(200), samples, "test");
+        assert!(
+            matches!(r.verdict, Verdict::StillGrowing { .. }),
+            "duplicate ticks must not mask growth, got {:?}",
+            r.verdict
+        );
+    }
+
+    #[test]
+    fn non_monotonic_ticks_do_not_panic_and_still_detect() {
+        // Decreasing/unsorted ticks previously underflowed the unsigned offset
+        // (debug panic / release wrap). Index-based fit is immune; growth by index
+        // is still flagged.
+        let samples: Vec<(u64, u64)> = vec![
+            (100, 100_000_000),
+            (50, 110_000_000),
+            (200, 120_000_000),
+            (10, 130_000_000),
+            (150, 140_000_000),
+            (5, 150_000_000),
+        ];
+        let r = report_from_samples(&SoakConfig::iterations(200), samples, "test");
+        assert!(matches!(r.verdict, Verdict::StillGrowing { .. }));
+    }
+
+    #[test]
+    fn flat_series_still_passes() {
+        // Guard against a false FAIL: a genuinely flat series must plateau.
+        let samples: Vec<(u64, u64)> = (0..12).map(|i| (i, 100_000_000)).collect();
+        let r = report_from_samples(&SoakConfig::iterations(200), samples, "test");
+        assert!(matches!(r.verdict, Verdict::Pass), "flat must pass, got {:?}", r.verdict);
+    }
+
+    #[test]
+    fn fit_growth_handles_unsorted_drivers() {
+        // Must not panic on unsorted/non-monotonic drivers (min-offset, not first).
+        let fit = fit_growth(&[(100, 1), (1, 2), (50, 3), (0, 4)]);
+        assert!(fit.slope.is_finite());
+    }
+
+    #[test]
+    #[should_panic(expected = "at least 2 points")]
+    fn assert_linear_in_rejects_too_few_points() {
+        assert_linear_in(&[(1, 100)], 1.0);
+    }
+
+    #[test]
+    #[should_panic(expected = "finite and non-negative")]
+    fn assert_linear_in_rejects_infinite_budget() {
+        assert_linear_in(&[(1, 100), (2, 200)], f64::INFINITY);
+    }
+
+    #[test]
+    #[should_panic(expected = "distinct driver")]
+    fn assert_linear_in_rejects_no_driver_spread() {
+        // Two points, same driver → zero x-spread → slope 0 → would false-pass.
+        assert_linear_in(&[(7, 0), (7, 1_000_000_000)], 0.0);
     }
 
     #[test]
