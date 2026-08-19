@@ -21,11 +21,33 @@ fn verdict_of(series: &[u64], slope_budget: f64, cap: Option<u64>) -> Verdict {
 }
 
 proptest! {
-    // A perfectly flat series is always a plateau, whatever the (positive) budget.
+    // A perfectly flat series is always a plateau, whatever the (positive) budget —
+    // by default movement is not required, so a bounded (flat) workload never false
+    // FAILs. (Set require_movement to demand evidence the run exercised memory.)
     #[test]
     fn flat_series_never_false_fails(level in 1u64..1_000_000_000, n in 10usize..300) {
         let series = vec![level; n];
         prop_assert_eq!(verdict_of(&series, 4096.0, None), Verdict::Pass);
+    }
+
+    // With require_movement set, a perfectly flat CONSTANT series moved zero bytes —
+    // indistinguishable from a stuck sampler or a workload that never allocated — so
+    // it is INCONCLUSIVE, not a pass.
+    #[test]
+    fn constant_series_is_inconclusive_when_movement_required(
+        level in 1u64..1_000_000_000, n in 10usize..300
+    ) {
+        let samples: Vec<(u64, u64)> = (0..n as u64).map(|i| (i, level)).collect();
+        let cfg = SoakConfig::iterations(n as u64)
+            .sample_every(1)
+            .slope_budget(4096.0)
+            .require_movement(1);
+        let verdict = report_from_samples(&cfg, samples, "test").verdict;
+        prop_assert!(
+            matches!(verdict, Verdict::InsufficientSamples { .. }),
+            "constant series under require_movement must be inconclusive, got {:?}",
+            verdict
+        );
     }
 
     // A steadily rising series whose per-sample step clearly exceeds the budget must
@@ -65,6 +87,7 @@ proptest! {
             max_bytes: None,
             slope_bytes_per_sample: f64::NAN,
             min_r2_for_growth: f64::NAN,
+            min_movement_bytes: 0,
         };
         match report_from_samples(&cfg, samples, "test").verdict {
             Verdict::StillGrowing { .. } => {}

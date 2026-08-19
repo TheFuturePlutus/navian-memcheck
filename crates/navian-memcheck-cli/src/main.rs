@@ -35,6 +35,9 @@ OPTIONS:
     --warmup <FRAC>        Fraction discarded before the plateau fit (default 0.5)
     --slope-budget <SIZE>  Max back-half growth per sample, e.g. 2mb (default 1mb)
     --max <SIZE>           Hard ceiling on peak RSS, e.g. 6gb (default: none)
+    --min-movement <SIZE>  Require RSS to span at least SIZE (peak-trough), else
+                           report INCONCLUSIVE — proves the run actually exercised
+                           memory (default: off; a flat run passes but reports moved)
     --format <text|json>   Output format (default text)
     -h, --help             Print this help
 
@@ -42,6 +45,11 @@ The target runs in its own process group; the whole tree's RSS is summed, and th
 whole group is stopped at the budget. If the target exits on its own before the
 budget, the run is INCONCLUSIVE (a truncated soak can't certify a plateau) — for a
 finite workload, size --samples so the tool stops it first.
+
+LIMITATION: RSS is summed over this one process GROUP. A target that re-groups —
+setsid(2), or a double-fork daemonize — leaves the group and its memory stops being
+counted, so a leak there can read as a flat (under-counted) plateau. Don't soak a
+process that daemonizes; run its foreground/no-detach mode instead.
 
 EXIT CODES:
     0  memory plateaued (and stayed under --max), full soak completed
@@ -103,6 +111,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
             "--slope-budget" => opts.slope_budget = parse_size(&val()?)? as f64,
             "--max" => opts.max_bytes = Some(parse_size(&val()?)?),
+            "--min-movement" => opts.min_movement = parse_size(&val()?)?,
             "--format" => {
                 opts.json = match val()?.as_str() {
                     "json" => true,
@@ -235,6 +244,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         max_bytes: opts.max_bytes,
         slope_bytes_per_sample: opts.slope_budget,
         min_r2_for_growth: 0.0, // r² floor off by default (see the library docs)
+        min_movement_bytes: opts.min_movement, // movement enforcement (off unless set)
     };
     let report = report_from_samples(&cfg, samples, "rss");
 
@@ -340,21 +350,52 @@ fn print_json(report: &navian_memcheck::SoakReport, child_exited: Option<i32>) {
         ),
     };
     let exited = child_exited.map_or_else(|| "null".into(), |c| c.to_string());
+    // JSON array of the advisory trust-warnings (each string escaped).
+    let warnings = {
+        let items: Vec<String> = report
+            .trust_warnings
+            .iter()
+            .map(|w| format!("\"{}\"", json_escape(w)))
+            .collect();
+        format!("[{}]", items.join(","))
+    };
     // `ok` is the overall gate (matches exit 0): memory passed AND the target ran
     // the full soak. `passed` is just the memory verdict, kept for detail.
     let ok = child_exited.is_none() && report.passed();
     println!(
         "{{\"ok\":{ok},\"passed\":{},\"verdict\":\"{verdict}\",\"detail\":{detail},\
-\"sampler\":\"{}\",\"samples\":{},\"baseline_bytes\":{},\"peak_bytes\":{},\
-\"back_half_slope_bytes_per_sample\":{:.1},\"back_half_r2\":{:.4},\"child_exit_code\":{exited}}}",
+\"sampler\":\"{}\",\"samples\":{},\"baseline_bytes\":{},\"peak_bytes\":{},\"moved_bytes\":{},\
+\"back_half_slope_bytes_per_sample\":{:.1},\"back_half_r2\":{:.4},\"trust_warnings\":{warnings},\"child_exit_code\":{exited}}}",
         report.passed(),
         report.sampler_kind,
         report.samples.len(),
         report.baseline,
         report.peak,
+        report.moved_bytes,
         report.back_half_slope,
         report.back_half_r2,
     );
+}
+
+/// Minimal JSON string escaping for the (tool-authored) warning strings: the two
+/// characters that would break a JSON string literal, plus control chars.
+fn json_escape(s: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 struct Opts {
@@ -365,6 +406,7 @@ struct Opts {
     warmup: f64,
     slope_budget: f64,
     max_bytes: Option<u64>,
+    min_movement: u64,
     json: bool,
 }
 
@@ -378,6 +420,7 @@ impl Default for Opts {
             warmup: 0.5,
             slope_budget: 1024.0 * 1024.0, // 1 MB/sample
             max_bytes: None,
+            min_movement: 0, // movement enforcement off unless --min-movement is set
             json: false,
         }
     }

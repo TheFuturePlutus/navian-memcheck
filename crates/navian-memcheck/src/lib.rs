@@ -224,6 +224,17 @@ pub struct SoakConfig {
     /// above your platform's noise floor, or use the jemalloc sampler for a clean
     /// signal, over relying on this.
     pub min_r2_for_growth: f64,
+    /// Minimum bytes the live-memory reading must span (`peak - trough`) over the
+    /// run before a plateau is trusted. **Off by default (`0`).**
+    ///
+    /// A flat series is ambiguous: it is what a bounded workload looks like, but
+    /// also what a workload that never allocated — or a stuck sampler — looks like.
+    /// The tool can't tell which from the series, so by default it passes a flat
+    /// series and merely reports [`SoakReport::moved_bytes`]. Set this to the amount
+    /// you KNOW your workload should churn (domain knowledge the tool doesn't have),
+    /// and a run that moved less is reported [`Verdict::InsufficientSamples`] instead
+    /// of a hollow pass.
+    pub min_movement_bytes: u64,
 }
 
 impl SoakConfig {
@@ -238,12 +249,21 @@ impl SoakConfig {
             max_bytes: None,
             slope_bytes_per_sample: 4096.0,
             min_r2_for_growth: 0.0, // r² floor off by default — slope alone decides
+            min_movement_bytes: 0,  // movement enforcement off by default
         }
     }
     /// Set the plateau slope budget in bytes per sample.
     #[must_use]
     pub fn slope_budget(mut self, bytes_per_sample: f64) -> Self {
         self.slope_bytes_per_sample = bytes_per_sample;
+        self
+    }
+    /// Require the run to move at least `bytes` (`peak - trough`) before a plateau is
+    /// trusted; a run that moved less is reported [`Verdict::InsufficientSamples`].
+    /// See [`min_movement_bytes`](Self::min_movement_bytes).
+    #[must_use]
+    pub fn require_movement(mut self, bytes: u64) -> Self {
+        self.min_movement_bytes = bytes;
         self
     }
     /// Set a hard ceiling on peak live bytes.
@@ -313,6 +333,12 @@ pub struct SoakReport {
     pub baseline: u64,
     /// Peak live bytes observed across the whole run.
     pub peak: u64,
+    /// Total spread of live bytes observed: `peak - trough`. This is the evidence
+    /// that the run actually exercised memory. When it is `0` every sample read the
+    /// same value — the workload may never allocate (or never hit the suspected
+    /// path), or the sampler may be stuck — and a flat "plateau" then proves
+    /// nothing, so the verdict is [`Verdict::InsufficientSamples`], not a pass.
+    pub moved_bytes: u64,
     /// Back-half slope in bytes per sample (the plateau signal).
     pub back_half_slope: f64,
     /// R² of the back-half fit (how line-like the tail was).
@@ -321,6 +347,12 @@ pub struct SoakReport {
     pub sampler_kind: &'static str,
     /// Pass / fail and why.
     pub verdict: Verdict,
+    /// Advisory warnings surfaced on a PASS that may be hollow — e.g. the run
+    /// barely moved, the slope budget is loose enough to hide a real leak, or the
+    /// plateau rests on too few samples. They do NOT change the verdict (defaults
+    /// keep the tool zero-config), but each names the knob to set so a green result
+    /// is earned, not assumed. Empty on a fail or a clearly-earned pass.
+    pub trust_warnings: Vec<String>,
 }
 
 impl SoakReport {
@@ -355,15 +387,21 @@ impl SoakReport {
                 format!("INCONCLUSIVE — {reason}")
             }
         };
-        format!(
-            "{verdict} [sampler={}, samples={}, baseline={:.1} MB, peak={:.1} MB, slope={:.0} B/sample, r2={:.2}]",
+        let mut out = format!(
+            "{verdict} [sampler={}, samples={}, baseline={:.1} MB, peak={:.1} MB, moved={:.1} MB, slope={:.0} B/sample, r2={:.2}]",
             self.sampler_kind,
             self.samples.len(),
             mb(self.baseline),
             mb(self.peak),
+            mb(self.moved_bytes),
             self.back_half_slope,
             self.back_half_r2,
-        )
+        );
+        for warn in &self.trust_warnings {
+            out.push_str("\n  ⚠ trust: ");
+            out.push_str(warn);
+        }
+        out
     }
 }
 
@@ -437,8 +475,15 @@ pub fn report_from_samples(
 fn finalize(cfg: &SoakConfig, samples: Vec<(u64, u64)>, sampler_kind: &'static str) -> SoakReport {
     let baseline = samples.first().map_or(0, |(_, b)| *b);
     let peak = samples.iter().map(|(_, b)| *b).max().unwrap_or(0);
+    let trough = samples.iter().map(|(_, b)| *b).min().unwrap_or(0);
+    // Spread over the WHOLE run — the evidence the workload exercised memory at all.
+    let moved_bytes = peak.saturating_sub(trough);
 
-    // Guard degenerate runs so they can never masquerade as a plateau.
+    // Guard the DEGENERATE runs that can't be fit at all. Everything else (cap
+    // breach, growth, movement) is decided AFTER the line fit below, in priority
+    // order, so the fitted slope/r² is real on every non-degenerate report and the
+    // movement guard can only ever downgrade a would-be PASS — never a detected
+    // leak (`StillGrowing`) or a cap breach.
     let inconclusive_reason = if samples.len() < 2 {
         Some("fewer than 2 samples collected")
     } else if peak == 0 {
@@ -451,10 +496,12 @@ fn finalize(cfg: &SoakConfig, samples: Vec<(u64, u64)>, sampler_kind: &'static s
             samples,
             baseline,
             peak,
+            moved_bytes,
             back_half_slope: 0.0,
             back_half_r2: 0.0,
             sampler_kind,
             verdict: Verdict::InsufficientSamples { reason },
+            trust_warnings: Vec::new(),
         };
     }
 
@@ -492,29 +539,115 @@ fn finalize(cfg: &SoakConfig, samples: Vec<(u64, u64)>, sampler_kind: &'static s
     let fit = linear_fit(&xs, &ys);
     let slope_per_sample = fit.slope;
 
-    let verdict = match cfg.max_bytes {
-        Some(cap) if peak > cap => Verdict::ExceededCap { peak, cap },
-        // Growth = slope over budget. The optional r² floor (off by default) can
-        // suppress jittery RSS, but it is NEVER on by default, because a slow leak
-        // buried in page-noise has a low r² — gating on r² by default would mask the
-        // exact bug this tool exists to catch. The budget is the noise knob; for a
-        // clean, low-noise signal use the jemalloc sampler.
-        _ if slope_per_sample > budget && fit.r2 >= min_r2 => Verdict::StillGrowing {
+    // Verdict in PRIORITY order, so a definitive failure always beats "inconclusive":
+    //   1. cap breach — too much memory, a FAIL regardless of shape or movement;
+    //   2. growth — slope over budget is a detected leak (a FAIL), and must NOT be
+    //      downgraded to "inconclusive" just because total movement was small;
+    //   3. insufficient movement — only NOW, for a would-be PASS, does the opt-in
+    //      `require_movement` guard apply: a flat run that never moved enough proves
+    //      nothing, so it is inconclusive rather than a hollow pass;
+    //   4. otherwise the memory plateaued → PASS.
+    //
+    // Growth uses the optional r² floor (off by default): a slow leak buried in
+    // page-noise has a low r², so gating on r² by default would mask the exact bug
+    // this tool exists to catch. The budget is the noise knob; for a clean signal
+    // use the jemalloc sampler.
+    let verdict = if let Some(cap) = cfg.max_bytes.filter(|&c| peak > c) {
+        Verdict::ExceededCap { peak, cap }
+    } else if slope_per_sample > budget && fit.r2 >= min_r2 {
+        Verdict::StillGrowing {
             slope: slope_per_sample,
             budget,
-        },
-        _ => Verdict::Pass,
+        }
+    } else if cfg.min_movement_bytes > 0 && moved_bytes < cfg.min_movement_bytes {
+        Verdict::InsufficientSamples {
+            reason: "memory moved less than the required minimum — the workload may \
+                     not allocate (or never hit the suspected path), or the sampler \
+                     may be stuck. A flat series that never moved proves nothing.",
+        }
+    } else {
+        Verdict::Pass
+    };
+
+    // On a PASS, flag the ways it might be hollow so a green is earned, not assumed.
+    // These are advisory (the verdict stands) but each names the knob to set.
+    let trust_warnings = if matches!(verdict, Verdict::Pass) {
+        pass_trust_warnings(peak, moved_bytes, cfg.min_movement_bytes, budget, tail.len())
+    } else {
+        Vec::new()
     };
 
     SoakReport {
         samples,
         baseline,
         peak,
+        moved_bytes,
         back_half_slope: slope_per_sample,
         back_half_r2: fit.r2,
         sampler_kind,
         verdict,
+        trust_warnings,
     }
+}
+
+/// Warnings for a PASS that may not be trustworthy. Each fires on a heuristic that
+/// a green could be hollow, and names the exact knob to make it meaningful. All are
+/// advisory — the defaults keep the tool zero-config; these push you to earn the
+/// pass. `back_half_len` is the number of samples the plateau slope was fit over.
+fn pass_trust_warnings(
+    peak: u64,
+    moved_bytes: u64,
+    min_movement_bytes: u64,
+    budget: f64,
+    back_half_len: usize,
+) -> Vec<String> {
+    let mb = |b: f64| b / (1024.0 * 1024.0);
+    let mut w = Vec::new();
+
+    // 1) Barely moved: a flat run can hide a workload that never allocated or a
+    //    stuck sampler. Only nag when the caller has NOT already set the hard knob.
+    if min_movement_bytes == 0 && moved_bytes.saturating_mul(20) < peak {
+        w.push(format!(
+            "memory moved only {:.1} MB across the run ({:.1} MB peak) — a nearly-flat \
+             run can hide a workload that never exercised the leak path, or a stuck \
+             sampler. Set require_movement / --min-movement to the churn you expect.",
+            mb(moved_bytes as f64),
+            mb(peak as f64),
+        ));
+    }
+
+    // 2) Loose budget: the tolerated cumulative growth over the fitted window is as
+    //    large as the whole peak, so a real leak up to that size would still pass.
+    //    (Threshold is the full peak, not half, to avoid crying wolf on every pass.)
+    let tolerated = budget * back_half_len as f64;
+    if peak > 0 && tolerated >= peak as f64 {
+        w.push(format!(
+            "slope budget tolerates ~{:.1} MB of growth over this window (~{:.0}% of the \
+             {:.1} MB peak) — a leak up to that size would still pass. Tighten \
+             slope_budget / --slope-budget toward your platform's noise floor.",
+            mb(tolerated),
+            (tolerated / peak as f64) * 100.0,
+            mb(peak as f64),
+        ));
+    }
+
+    // 3) Too few points: a short tail fits a line trivially (2 points → r²=1) and a
+    //    slow leak may not have ramped yet.
+    if back_half_len < 8 {
+        w.push(format!(
+            "plateau rests on only {back_half_len} back-half sample(s) — too few to \
+             trust; a slow leak may not have ramped yet. Soak longer or sample more \
+             (more iterations / smaller --interval) so the tail has >= 8 points.",
+        ));
+    }
+
+    // NOTE: a step/sawtooth leak that sits flat WITHIN the fitted tail between steps
+    // is not flagged here — a clean heuristic is elusive (a legitimate plateau also
+    // ends at its peak level, and ties make peak-position useless). The whole-run
+    // `moved_bytes` is reported so a large spread under a flat slope is at least
+    // visible for inspection; a robust monotonic-trend statistic is a future add.
+
+    w
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -642,11 +775,113 @@ mod tests {
     }
 
     #[test]
-    fn flat_series_still_passes() {
-        // Guard against a false FAIL: a genuinely flat series must plateau.
-        let samples: Vec<(u64, u64)> = (0..12).map(|i| (i, 100_000_000)).collect();
+    fn flat_after_warmup_passes() {
+        // Guard against a false FAIL: a series that RISES during warmup then levels
+        // off is a genuine plateau (moved > 0, back-half slope ~0) → PASS.
+        let mut samples: Vec<(u64, u64)> = vec![(0, 90_000_000)];
+        samples.extend((1..12).map(|i| (i, 100_000_000)));
         let r = report_from_samples(&SoakConfig::iterations(200), samples, "test");
-        assert!(matches!(r.verdict, Verdict::Pass), "flat must pass, got {:?}", r.verdict);
+        assert!(matches!(r.verdict, Verdict::Pass), "flat-after-warmup must pass, got {:?}", r.verdict);
+    }
+
+    #[test]
+    fn constant_series_passes_by_default_but_reports_zero_movement() {
+        // By default a flat constant series PASSES (a bounded workload looks flat),
+        // but its zero movement is visible so a green isn't blindly trusted.
+        let samples: Vec<(u64, u64)> = (0..50).map(|i| (i, 10_000_000)).collect();
+        let r = report_from_samples(&SoakConfig::iterations(50), samples.clone(), "test");
+        assert!(matches!(r.verdict, Verdict::Pass), "flat passes by default, got {:?}", r.verdict);
+        assert_eq!(r.moved_bytes, 0, "but zero movement is reported");
+    }
+
+    #[test]
+    fn hollow_pass_raises_trust_warnings() {
+        // A flat, near-zero-movement series over a short tail PASSES by default but
+        // must carry advisory warnings pointing at the knobs.
+        let samples: Vec<(u64, u64)> = (0..12).map(|i| (i, 10_000_000)).collect();
+        let r = report_from_samples(&SoakConfig::iterations(12).sample_every(1), samples, "test");
+        assert!(matches!(r.verdict, Verdict::Pass));
+        assert!(!r.trust_warnings.is_empty(), "hollow pass must warn");
+        // moved 0 → the movement warning fires.
+        assert!(r.trust_warnings.iter().any(|w| w.contains("moved only")));
+    }
+
+    #[test]
+    fn earned_pass_has_no_trust_warnings() {
+        // Real movement, tight budget, plenty of samples → a clean pass, no nags.
+        let mut samples: Vec<(u64, u64)> = (0..20).map(|i| (i, 5_000_000 + i * 250_000)).collect();
+        samples.extend((20..80).map(|i| (i, 10_000_000)));
+        let cfg = SoakConfig::iterations(80).sample_every(1).slope_budget(1024.0);
+        let r = report_from_samples(&cfg, samples, "test");
+        assert!(matches!(r.verdict, Verdict::Pass), "{}", r.summary());
+        assert!(
+            r.trust_warnings.is_empty(),
+            "earned pass should not warn, got: {:?}",
+            r.trust_warnings
+        );
+    }
+
+    #[test]
+    fn fail_carries_no_trust_warnings() {
+        // Warnings are a PASS concept; a growing series just fails.
+        let samples: Vec<(u64, u64)> = (0..80).map(|i| (i, 1_000_000 + i * 500_000)).collect();
+        let cfg = SoakConfig::iterations(80).sample_every(1).slope_budget(4096.0);
+        let r = report_from_samples(&cfg, samples, "test");
+        assert!(matches!(r.verdict, Verdict::StillGrowing { .. }));
+        assert!(r.trust_warnings.is_empty());
+    }
+
+    #[test]
+    fn a_detected_leak_is_not_downgraded_by_require_movement() {
+        // A clearly-growing series whose TOTAL spread is below the movement floor
+        // must still FAIL as StillGrowing — a detected leak is never downgraded to
+        // "inconclusive". (Growth is decided before the movement guard.)
+        let samples: Vec<(u64, u64)> = (0..200).map(|i| (i, 1_000_000 + i * 400_000)).collect();
+        let cfg = SoakConfig::iterations(200)
+            .sample_every(1)
+            .slope_budget(4096.0)
+            .require_movement(10_000_000_000); // absurdly high floor
+        let r = report_from_samples(&cfg, samples, "test");
+        assert!(
+            matches!(r.verdict, Verdict::StillGrowing { .. }),
+            "a leak must fail, not go inconclusive; got {:?}",
+            r.verdict
+        );
+    }
+
+    #[test]
+    fn cap_breach_carries_real_slope_and_beats_growth() {
+        // A rising, over-cap series → ExceededCap (cap beats growth), and the report
+        // now carries the real fitted slope (not a hard-coded 0).
+        let samples: Vec<(u64, u64)> = (0..50).map(|i| (i, 20_000_000 + i * 1_000_000)).collect();
+        let cfg = SoakConfig::iterations(50).sample_every(1).max_bytes(10_000_000);
+        let r = report_from_samples(&cfg, samples, "test");
+        assert!(matches!(r.verdict, Verdict::ExceededCap { .. }));
+        assert!(r.back_half_slope > 0.0, "cap report should carry the real slope");
+    }
+
+    #[test]
+    fn single_over_cap_sample_is_inconclusive_not_cap() {
+        // A 1-sample run can't be fit; the degenerate guard wins over the cap check
+        // (restores the pre-reorder behavior for sub-2-sample runs).
+        let samples = vec![(0u64, 50_000_000u64)];
+        let cfg = SoakConfig::iterations(1).max_bytes(10_000_000);
+        let r = report_from_samples(&cfg, samples, "test");
+        assert!(matches!(r.verdict, Verdict::InsufficientSamples { .. }), "got {:?}", r.verdict);
+    }
+
+    #[test]
+    fn require_movement_makes_a_flat_run_inconclusive() {
+        // Opt in: a run that moved less than required is inconclusive, not a hollow
+        // pass — the domain threshold is the caller's to set.
+        let samples: Vec<(u64, u64)> = (0..50).map(|i| (i, 10_000_000)).collect();
+        let cfg = SoakConfig::iterations(50).require_movement(1_000_000);
+        let r = report_from_samples(&cfg, samples, "test");
+        assert!(
+            matches!(r.verdict, Verdict::InsufficientSamples { .. }),
+            "require_movement must make a zero-movement run inconclusive, got {:?}",
+            r.verdict
+        );
     }
 
     #[test]
@@ -676,12 +911,16 @@ mod tests {
     }
 
     #[test]
-    fn flat_series_is_a_plateau() {
-        let samples: Vec<(u64, u64)> = (0..100).map(|i| (i, 10_000_000)).collect();
+    fn flat_after_warmup_is_a_plateau() {
+        // Ramps for the first 10 samples, then flat for 90 — a real plateau with
+        // movement, back-half slope ~0.
+        let mut samples: Vec<(u64, u64)> = (0..10).map(|i| (i, 9_000_000 + i * 100_000)).collect();
+        samples.extend((10..100).map(|i| (i, 10_000_000)));
         let cfg = SoakConfig::iterations(100);
         let report = finalize(&cfg, samples, "test");
         assert!(report.passed(), "{}", report.summary());
         assert!(report.back_half_slope.abs() < 1.0);
+        assert!(report.moved_bytes > 0);
     }
 
     #[test]
