@@ -82,9 +82,13 @@ use std::fmt;
 /// currently holding. Two implementations ship with the crate: [`RssSampler`]
 /// (always available) and `JemallocSampler` (with the `jemalloc` feature).
 pub trait Sampler {
-    /// Current live memory in bytes. Should be cheap enough to call thousands of
-    /// times per run.
-    fn sample(&self) -> u64;
+    /// Current live memory in bytes, or `None` if the reading FAILED (the platform
+    /// API was unavailable this call). `None` is NOT the same as `Some(0)`: a failed
+    /// read must not be recorded as zero bytes, which would depress peak/slope and
+    /// bias the run toward a false pass. A failed sample is skipped; if none ever
+    /// succeed the run is reported inconclusive. Should be cheap enough to call
+    /// thousands of times per run.
+    fn sample(&self) -> Option<u64>;
     /// Short human label for what is being measured (shown in reports).
     fn kind(&self) -> &'static str;
 }
@@ -95,8 +99,10 @@ pub trait Sampler {
 pub struct RssSampler;
 
 impl Sampler for RssSampler {
-    fn sample(&self) -> u64 {
-        memory_stats::memory_stats().map_or(0, |m| m.physical_mem as u64)
+    fn sample(&self) -> Option<u64> {
+        // None (not 0) when the platform RSS API is unavailable, so a failed read
+        // is skipped rather than injected as a spurious zero.
+        memory_stats::memory_stats().map(|m| m.physical_mem as u64)
     }
     fn kind(&self) -> &'static str {
         "rss"
@@ -114,11 +120,12 @@ pub struct JemallocSampler;
 
 #[cfg(feature = "jemalloc")]
 impl Sampler for JemallocSampler {
-    fn sample(&self) -> u64 {
+    fn sample(&self) -> Option<u64> {
         use tikv_jemalloc_ctl::{epoch, stats};
         // `allocated` is only refreshed when the epoch is advanced.
         let _ = epoch::advance();
-        stats::allocated::read().unwrap_or(0) as u64
+        // None (not 0) on a ctl read error, so a failed read is skipped.
+        stats::allocated::read().ok().map(|v| v as u64)
     }
     fn kind(&self) -> &'static str {
         "jemalloc/allocated"
@@ -447,13 +454,20 @@ pub fn soak_with<S: Sampler>(
 
     for i in 0..cfg.iterations {
         work(i);
+        // Skip a FAILED read rather than record it as 0 — a spurious zero would
+        // depress peak/slope and bias the run toward a false pass.
         if (i + 1) % every == 0 {
-            samples.push((i + 1, sampler.sample()));
+            if let Some(bytes) = sampler.sample() {
+                samples.push((i + 1, bytes));
+            }
         }
     }
-    // Guarantee at least one tail sample even if iterations isn't a multiple of `every`.
+    // Guarantee at least one tail sample even if iterations isn't a multiple of `every`
+    // (only when the tail read succeeds).
     if cfg.iterations > 0 && samples.last().map(|(it, _)| *it) != Some(cfg.iterations) {
-        samples.push((cfg.iterations, sampler.sample()));
+        if let Some(bytes) = sampler.sample() {
+            samples.push((cfg.iterations, bytes));
+        }
     }
 
     finalize(cfg, samples, sampler.kind())
