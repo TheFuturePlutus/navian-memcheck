@@ -50,7 +50,7 @@
 //!
 //! The default reads process RSS — coarser (page-granular, includes allocator
 //! retention) but zero-setup. For a cleaner in-process signal, enable the
-//! `jemalloc` feature and pass [`JemallocSampler`] to [`soak_with`]; it reads
+//! `jemalloc` feature and pass `JemallocSampler` to [`soak_with`]; it reads
 //! jemalloc `stats.allocated` (live bytes, no page noise). That requires jemalloc
 //! to be the global allocator — one line, and free for services already on it:
 //!
@@ -137,7 +137,7 @@ impl Sampler for JemallocSampler {
 /// This is [`RssSampler`] — it reads the OS and needs no allocator setup, so the
 /// zero-config path is just `cargo add navian-memcheck` plus one soak test. For a
 /// cleaner in-process signal, enable the `jemalloc` feature and pass
-/// [`JemallocSampler`] to [`soak_with`].
+/// `JemallocSampler` to [`soak_with`].
 pub type DefaultSampler = RssSampler;
 
 // ─────────────────────────────────────────────────────────────────────────────
